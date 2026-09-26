@@ -75,6 +75,23 @@ constdef JniResult : int {
 }
 
 /*
+ * JNI version constants: the value returned from JNI_OnLoad, or the
+ * version requested via Jvm.getEnv / Jvm.jniOf.
+ */
+constdef JniVersion : int {
+    JNI_VERSION_1_1 = 0x00010001,
+    JNI_VERSION_1_2 = 0x00010002,
+    JNI_VERSION_1_4 = 0x00010004,
+    JNI_VERSION_1_6 = 0x00010006,
+    JNI_VERSION_1_8 = 0x00010008,
+    JNI_VERSION_9   = 0x00090000,
+    JNI_VERSION_10  = 0x000A0000,
+    JNI_VERSION_19  = 0x00130000,
+    JNI_VERSION_20  = 0x00140000,
+    JNI_VERSION_21  = 0x00150000,
+}
+
+/*
  * used in ReleaseScalarArrayElements
  */
 const char JNI_COMMIT = 1;
@@ -100,8 +117,8 @@ alias JNIEnv = JNINativeInterface**;
 struct JJfieldID { char _unused; }
 struct JJmethodID { char _unused; }
 
-struct JJavaVM { char _unused; }
-alias JavaVM = JJavaVM*;
+// JavaVM mirrors JNIEnv: a pointer to the JNIInvokeInterface function table.
+alias JavaVM = JNIInvokeInterface**;
 
 struct Jni {
     JNIEnv env;
@@ -347,6 +364,31 @@ struct JNINativeInterface {
     IsVirtualThreadFunc  				isVirtualThreadFn;  
 }
 
+/*
+ * The JavaVM invocation interface - the function table behind a JavaVM
+ * handle (the JNI analog of JNINativeInterface). Entry order is fixed
+ * by the JNI ABI.
+ */
+struct JNIInvokeInterface {
+    void* reserved0;
+    void* reserved1;
+    void* reserved2;
+    DestroyJavaVMFunc destroyJavaVMFn;
+    AttachCurrentThreadFunc attachCurrentThreadFn;
+    DetachCurrentThreadFunc detachCurrentThreadFn;
+    GetEnvFunc getEnvFn;
+    AttachCurrentThreadAsDaemonFunc attachCurrentThreadAsDaemonFn;
+}
+
+/*
+ * Convenience wrapper over a JavaVM handle, mirroring Jni:
+ * initialize once with 'Jvm jvm = { vm, *vm };'
+ */
+struct Jvm {
+    JavaVM vm;
+    JNIInvokeInterface* vtable;
+}
+
 // JNI Functions
 
 alias GetVersionFunc 					= fn Jint(JNIEnv);
@@ -477,10 +519,10 @@ alias SetStaticIntFieldFunc 			= fn void(JNIEnv, Jclass cls, JfieldID fieldID, J
 alias SetStaticLongFieldFunc 			= fn void(JNIEnv, Jclass cls, JfieldID fieldID, Jlong value);
 alias SetStaticFloatFieldFunc 			= fn void(JNIEnv, Jclass cls, JfieldID fieldID, Jfloat value);
 alias SetStaticDoubleFieldFunc 			= fn void(JNIEnv, Jclass cls, JfieldID fieldID, Jdouble value);
-alias NewStringFunc 					= fn Jstring(JNIEnv, char* bytes);
+alias NewStringFunc 					= fn Jstring(JNIEnv, Jchar* unicode, Jsize len);
 alias GetStringLengthFunc 				= fn Jsize(JNIEnv, Jstring str);
-alias GetStringCharsFunc 				= fn char*(JNIEnv, Jstring str, Jboolean* isCopy);
-alias ReleaseStringCharsFunc 			= fn void(JNIEnv, Jstring str, char* chars);
+alias GetStringCharsFunc 				= fn Jchar*(JNIEnv, Jstring str, Jboolean* isCopy);
+alias ReleaseStringCharsFunc 			= fn void(JNIEnv, Jstring str, Jchar* chars);
 alias NewStringUTFFunc 					= fn Jstring(JNIEnv, char* bytes);
 alias GetStringUTFLengthFunc 			= fn Jsize(JNIEnv, Jstring str);
 alias GetStringUTFCharsFunc 			= fn char*(JNIEnv, Jstring str, Jboolean* isCopy);
@@ -534,7 +576,7 @@ alias RegisterNativesFunc   			= fn int(JNIEnv, Jclass, JNINativeMethod*, int);
 alias UnregisterNativesFunc 			= fn int(JNIEnv, Jclass);
 alias MonitorEnterFunc      			= fn int(JNIEnv, Jobject);
 alias MonitorExitFunc       			= fn int(JNIEnv, Jobject);
-alias GetJavaVMFunc         			= fn int(JNIEnv, JavaVM**);
+alias GetJavaVMFunc         			= fn int(JNIEnv, JavaVM* vm);
 alias GetStringRegionFunc               = fn void(JNIEnv, Jstring, Jsize, Jsize, ushort*);
 alias GetStringUTFRegionFunc            = fn void(JNIEnv, Jstring, Jsize, Jsize, char*);
 alias GetPrimitiveArrayCriticalFunc     = fn void*(JNIEnv, Jarray, bool*);
@@ -551,7 +593,26 @@ alias GetObjectRefTypeFunc 				= fn JobjectType(JNIEnv, Jobject);
 alias GetModuleFunc         			= fn Jobject(JNIEnv, Jclass);
 alias IsVirtualThreadFunc   			= fn bool(JNIEnv, Jobject);
 
+// JavaVM (JNIInvokeInterface) functions
+alias DestroyJavaVMFunc = fn Jint(JavaVM);
+alias AttachCurrentThreadFunc = fn Jint(JavaVM, void** penv, void* args);
+alias DetachCurrentThreadFunc = fn Jint(JavaVM);
+alias GetEnvFunc = fn Jint(JavaVM, void** penv, Jint version);
+alias AttachCurrentThreadAsDaemonFunc = fn Jint(JavaVM, void** penv, void* args);
+
 // Method implementations
+
+/*
+ * Packs a call argument of any primitive JNI type into a JValue union.
+ * The argument's static type determines the active member (sizes match
+ * the union layout); done by bit reinterpretation since C3 does not
+ * allow casting into a union directly.
+ */
+macro JValue packValue(val)
+{
+	$typeof(val) v = val;
+	return *(JValue*)(void*)&v;
+}
 
 fn Jint Jni.getVersion(Jni* self) {
 	return self.vtable.getVersionFn(self.env);
@@ -671,25 +732,28 @@ fn JmethodID Jni.getMethodID(Jni* self, Jclass cls, char* name, char* sig) {
 
 macro Jobject Jni.newObject(Jni* self, Jclass cls, JmethodID methodID, ...)
 {
-    JValue[$vacount] args;
-    
-    $for var $i = 0; $i < $vacount; $i++:
-        args[$i] = (JValue)$vaarg[$i];
-    $endfor
-    
-    return self.newObjectA((JNIEnv)&self, cls, methodID, args.ptr);
+	$if $vacount > 0:
+		JValue[$vacount] args;
+		$for var $i = 0; $i < $vacount; $i++:
+			args[$i] = packValue($vaarg[$i]);
+		$endfor
+		return self.newObjectA(cls, methodID, &args[0]);
+	$else
+		return self.newObjectA(cls, methodID, null);
+	$endif
 }
 
-macro Jobject Jni.callObjectMethod(Jni* self, Jobject obj, JmethodID methodID, ...) {
-	VaList args;
-
-    JValue[$vacount] args;
-    
-    $for var $i = 0; $i < $vacount; $i++:
-        args[$i] = (JValue)$vaarg[$i];
-    $endfor
-    
-    return self.callObjectMethodA((JNIEnv)&self, obj, methodID, args.ptr);
+macro Jobject Jni.callObjectMethod(Jni* self, Jobject obj, JmethodID methodID, ...)
+{
+	$if $vacount > 0:
+		JValue[$vacount] args;
+		$for var $i = 0; $i < $vacount; $i++:
+			args[$i] = packValue($vaarg[$i]);
+		$endfor
+		return self.callObjectMethodA(obj, methodID, &args[0]);
+	$else
+		return self.callObjectMethodA(obj, methodID, null);
+	$endif
 }
 
 fn Jobject Jni.callObjectMethodV(Jni* self, Jobject obj, JmethodID methodID, VaList args) {
@@ -700,16 +764,17 @@ fn Jobject Jni.callObjectMethodA(Jni* self, Jobject obj, JmethodID methodID, JVa
 	return self.vtable.callObjectMethodAFn(self.env, obj, methodID, args);
 }
 
-macro Jboolean Jni.callBooleanMethod(Jni* self, Jobject obj, JmethodID methodID, ...) {
-	VaList args;
-
-	JValue[$vacount] args;
-	
-	$for var $i = 0; $i < $vacount; $i++:
-		args[$i] = (JValue)$vaarg[$i];
-	$endfor
-	
-	return self.vtable.callBooleanMethodAFn(self.env, obj, methodID, args.ptr);
+macro Jboolean Jni.callBooleanMethod(Jni* self, Jobject obj, JmethodID methodID, ...)
+{
+	$if $vacount > 0:
+		JValue[$vacount] args;
+		$for var $i = 0; $i < $vacount; $i++:
+			args[$i] = packValue($vaarg[$i]);
+		$endfor
+		return self.callBooleanMethodA(obj, methodID, &args[0]);
+	$else
+		return self.callBooleanMethodA(obj, methodID, null);
+	$endif
 }
 
 fn Jboolean Jni.callBooleanMethodV(Jni* self, Jobject obj, JmethodID methodID, VaList args) {
@@ -720,16 +785,17 @@ fn Jboolean Jni.callBooleanMethodA(Jni* self, Jobject obj, JmethodID methodID, J
 	return self.vtable.callBooleanMethodAFn(self.env, obj, methodID, args);
 }
 
-macro Jbyte Jni.callByteMethod(Jni* self, Jobject obj, JmethodID methodID, ...) {
-	VaList args;
-
-	JValue[$vacount] args;
-	
-	$for var $i = 0; $i < $vacount; $i++:
-		args[$i] = (JValue)$vaarg[$i];
-	$endfor
-	
-	return self.vtable.callByteMethodAFn(self.env, obj, methodID, args.ptr);
+macro Jbyte Jni.callByteMethod(Jni* self, Jobject obj, JmethodID methodID, ...)
+{
+	$if $vacount > 0:
+		JValue[$vacount] args;
+		$for var $i = 0; $i < $vacount; $i++:
+			args[$i] = packValue($vaarg[$i]);
+		$endfor
+		return self.callByteMethodA(obj, methodID, &args[0]);
+	$else
+		return self.callByteMethodA(obj, methodID, null);
+	$endif
 }
 
 fn Jbyte Jni.callByteMethodV(Jni* self, Jobject obj, JmethodID methodID, VaList args) {
@@ -740,16 +806,17 @@ fn Jbyte Jni.callByteMethodA(Jni* self, Jobject obj, JmethodID methodID, JValue*
 	return self.vtable.callByteMethodAFn(self.env, obj, methodID, args);
 }
 
-macro Jchar Jni.callCharMethod(Jni* self, Jobject obj, JmethodID methodID, ...) {
-	VaList args;
-
-	JValue[$vacount] args;
-	
-	$for var $i = 0; $i < $vacount; $i++:
-		args[$i] = (JValue)$vaarg[$i];
-	$endfor
-	
-	return self.vtable.callCharMethodAFn(self.env, obj, methodID, args.ptr);
+macro Jchar Jni.callCharMethod(Jni* self, Jobject obj, JmethodID methodID, ...)
+{
+	$if $vacount > 0:
+		JValue[$vacount] args;
+		$for var $i = 0; $i < $vacount; $i++:
+			args[$i] = packValue($vaarg[$i]);
+		$endfor
+		return self.callCharMethodA(obj, methodID, &args[0]);
+	$else
+		return self.callCharMethodA(obj, methodID, null);
+	$endif
 }
 
 fn Jchar Jni.callCharMethodV(Jni* self, Jobject obj, JmethodID methodID, VaList args) {
@@ -760,16 +827,17 @@ fn Jchar Jni.callCharMethodA(Jni* self, Jobject obj, JmethodID methodID, JValue*
 	return self.vtable.callCharMethodAFn(self.env, obj, methodID, args);
 }
 
-macro Jshort Jni.callShortMethod(Jni* self, Jobject obj, JmethodID methodID, ...) {
-	VaList args;
-
-	JValue[$vacount] args;
-	
-	$for var $i = 0; $i < $vacount; $i++:
-		args[$i] = (JValue)$vaarg[$i];
-	$endfor
-	
-	return self.vtable.callShortMethodAFn(self.env, obj, methodID, args.ptr);
+macro Jshort Jni.callShortMethod(Jni* self, Jobject obj, JmethodID methodID, ...)
+{
+	$if $vacount > 0:
+		JValue[$vacount] args;
+		$for var $i = 0; $i < $vacount; $i++:
+			args[$i] = packValue($vaarg[$i]);
+		$endfor
+		return self.callShortMethodA(obj, methodID, &args[0]);
+	$else
+		return self.callShortMethodA(obj, methodID, null);
+	$endif
 }
 
 fn Jshort Jni.callShortMethodV(Jni* self, Jobject obj, JmethodID methodID, VaList args) {
@@ -784,9 +852,9 @@ macro Jint Jni.callIntMethod(Jni* self, Jobject obj, JmethodID methodID, ...) {
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callIntMethodAFn(self.env, obj, methodID, args.ptr);
+        return self.vtable.callIntMethodAFn(self.env, obj, methodID, &args[0]);
     $else
         return self.vtable.callIntMethodAFn(self.env, obj, methodID, null);
     $endif
@@ -804,9 +872,9 @@ macro Jlong Jni.callLongMethod(Jni* self, Jobject obj, JmethodID methodID, ...) 
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callLongMethodAFn(self.env, obj, methodID, args.ptr);
+        return self.vtable.callLongMethodAFn(self.env, obj, methodID, &args[0]);
     $else
         return self.vtable.callLongMethodAFn(self.env, obj, methodID, null);
     $endif
@@ -824,9 +892,9 @@ macro Jfloat Jni.callFloatMethod(Jni* self, Jobject obj, JmethodID methodID, ...
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callFloatMethodAFn(self.env, obj, methodID, args.ptr);
+        return self.vtable.callFloatMethodAFn(self.env, obj, methodID, &args[0]);
     $else
         return self.vtable.callFloatMethodAFn(self.env, obj, methodID, null);
     $endif
@@ -844,9 +912,9 @@ macro Jdouble Jni.callDoubleMethod(Jni* self, Jobject obj, JmethodID methodID, .
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callDoubleMethodAFn(self.env, obj, methodID, args.ptr);
+        return self.vtable.callDoubleMethodAFn(self.env, obj, methodID, &args[0]);
     $else
         return self.vtable.callDoubleMethodAFn(self.env, obj, methodID, null);
     $endif
@@ -864,9 +932,9 @@ macro void Jni.callVoidMethod(Jni* self, Jobject obj, JmethodID methodID, ...) {
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        self.vtable.callVoidMethodAFn(self.env, obj, methodID, args.ptr);
+        self.vtable.callVoidMethodAFn(self.env, obj, methodID, &args[0]);
     $else
         self.vtable.callVoidMethodAFn(self.env, obj, methodID, null);
     $endif
@@ -884,9 +952,9 @@ macro Jobject Jni.callNonvirtualObjectMethod(Jni* self, Jobject obj, Jclass cls,
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callNonvirtualObjectMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callNonvirtualObjectMethodAFn(self.env, obj, cls, methodID, &args[0]);
     $else
         return self.vtable.callNonvirtualObjectMethodAFn(self.env, obj, cls, methodID, null);
     $endif
@@ -904,9 +972,9 @@ macro Jboolean Jni.callNonvirtualBooleanMethod(Jni* self, Jobject obj, Jclass cl
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callNonvirtualBooleanMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callNonvirtualBooleanMethodAFn(self.env, obj, cls, methodID, &args[0]);
     $else
         return self.vtable.callNonvirtualBooleanMethodAFn(self.env, obj, cls, methodID, null);
     $endif
@@ -924,9 +992,9 @@ macro Jbyte Jni.callNonvirtualByteMethod(Jni* self, Jobject obj, Jclass cls, Jme
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callNonvirtualByteMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callNonvirtualByteMethodAFn(self.env, obj, cls, methodID, &args[0]);
     $else
         return self.vtable.callNonvirtualByteMethodAFn(self.env, obj, cls, methodID, null);
     $endif
@@ -944,9 +1012,9 @@ macro Jchar Jni.callNonvirtualCharMethod(Jni* self, Jobject obj, Jclass cls, Jme
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callNonvirtualCharMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callNonvirtualCharMethodAFn(self.env, obj, cls, methodID, &args[0]);
     $else
         return self.vtable.callNonvirtualCharMethodAFn(self.env, obj, cls, methodID, null);
     $endif
@@ -964,9 +1032,9 @@ macro Jshort Jni.callNonvirtualShortMethod(Jni* self, Jobject obj, Jclass cls, J
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callNonvirtualShortMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callNonvirtualShortMethodAFn(self.env, obj, cls, methodID, &args[0]);
     $else
         return self.vtable.callNonvirtualShortMethodAFn(self.env, obj, cls, methodID, null);
     $endif
@@ -984,9 +1052,9 @@ macro Jint Jni.callNonvirtualIntMethod(Jni* self, Jobject obj, Jclass cls, Jmeth
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callNonvirtualIntMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callNonvirtualIntMethodAFn(self.env, obj, cls, methodID, &args[0]);
     $else
         return self.vtable.callNonvirtualIntMethodAFn(self.env, obj, cls, methodID, null);
     $endif
@@ -1004,9 +1072,9 @@ macro Jlong Jni.callNonvirtualLongMethod(Jni* self, Jobject obj, Jclass cls, Jme
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callNonvirtualLongMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callNonvirtualLongMethodAFn(self.env, obj, cls, methodID, &args[0]);
     $else
         return self.vtable.callNonvirtualLongMethodAFn(self.env, obj, cls, methodID, null);
     $endif
@@ -1024,9 +1092,9 @@ macro Jfloat Jni.callNonvirtualFloatMethod(Jni* self, Jobject obj, Jclass cls, J
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callNonvirtualFloatMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callNonvirtualFloatMethodAFn(self.env, obj, cls, methodID, &args[0]);
     $else
         return self.vtable.callNonvirtualFloatMethodAFn(self.env, obj, cls, methodID, null);
     $endif
@@ -1044,9 +1112,9 @@ macro Jdouble Jni.callNonvirtualDoubleMethod(Jni* self, Jobject obj, Jclass cls,
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callNonvirtualDoubleMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callNonvirtualDoubleMethodAFn(self.env, obj, cls, methodID, &args[0]);
     $else
         return self.vtable.callNonvirtualDoubleMethodAFn(self.env, obj, cls, methodID, null);
     $endif
@@ -1064,9 +1132,9 @@ macro void Jni.callNonvirtualVoidMethod(Jni* self, Jobject obj, Jclass cls, Jmet
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        self.vtable.callNonvirtualVoidMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        self.vtable.callNonvirtualVoidMethodAFn(self.env, obj, cls, methodID, &args[0]);
     $else
         self.vtable.callNonvirtualVoidMethodAFn(self.env, obj, cls, methodID, null);
     $endif
@@ -1166,10 +1234,10 @@ macro Jobject Jni.callStaticObjectMethod(Jni* self, Jclass cls, JmethodID method
         JValue[$vacount] args;
         
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
         
-        return self.vtable.callStaticObjectMethodAFn(self.env, cls, methodID, args.ptr);
+        return self.vtable.callStaticObjectMethodAFn(self.env, cls, methodID, &args[0]);
     $else
         return self.vtable.callStaticObjectMethodAFn(self.env, cls, methodID, null);
     $endif
@@ -1187,11 +1255,11 @@ macro Jboolean Jni.callStaticBooleanMethod(Jni* self, Jclass cls, JmethodID meth
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callStaticBooleanMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callStaticBooleanMethodAFn(self.env, cls, methodID, &args[0]);
     $else
-        return self.vtable.callStaticBooleanMethodAFn(self.env, obj, cls, methodID, null);
+        return self.vtable.callStaticBooleanMethodAFn(self.env, cls, methodID, null);
     $endif
 }
 
@@ -1207,11 +1275,11 @@ macro Jbyte Jni.callStaticByteMethod(Jni* self, Jclass cls, JmethodID methodID, 
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callStaticByteMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callStaticByteMethodAFn(self.env, cls, methodID, &args[0]);
     $else
-        return self.vtable.callStaticByteMethodAFn(self.env, obj, cls, methodID, null);
+        return self.vtable.callStaticByteMethodAFn(self.env, cls, methodID, null);
     $endif
 }
 
@@ -1227,11 +1295,11 @@ macro Jchar Jni.callStaticCharMethod(Jni* self, Jclass cls, JmethodID methodID, 
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callStaticCharMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callStaticCharMethodAFn(self.env, cls, methodID, &args[0]);
     $else
-        return self.vtable.callStaticCharMethodAFn(self.env, obj, cls, methodID, null);
+        return self.vtable.callStaticCharMethodAFn(self.env, cls, methodID, null);
     $endif
 }
 
@@ -1247,11 +1315,11 @@ macro Jshort Jni.callStaticShortMethod(Jni* self, Jclass cls, JmethodID methodID
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callStaticShortMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callStaticShortMethodAFn(self.env, cls, methodID, &args[0]);
     $else
-        return self.vtable.callStaticShortMethodAFn(self.env, obj, cls, methodID, null);
+        return self.vtable.callStaticShortMethodAFn(self.env, cls, methodID, null);
     $endif
 }
 
@@ -1267,11 +1335,11 @@ macro Jint Jni.callStaticIntMethod(Jni* self, Jclass cls, JmethodID methodID, ..
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callStaticIntMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callStaticIntMethodAFn(self.env, cls, methodID, &args[0]);
     $else
-        return self.vtable.callStaticIntMethodAFn(self.env, obj, cls, methodID, null);
+        return self.vtable.callStaticIntMethodAFn(self.env, cls, methodID, null);
     $endif
 }
 
@@ -1287,11 +1355,11 @@ macro Jlong Jni.callStaticLongMethod(Jni* self, Jclass cls, JmethodID methodID, 
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callStaticLongMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callStaticLongMethodAFn(self.env, cls, methodID, &args[0]);
     $else
-        return self.vtable.callStaticLongMethodAFn(self.env, obj, cls, methodID, null);
+        return self.vtable.callStaticLongMethodAFn(self.env, cls, methodID, null);
     $endif
 }
 
@@ -1307,11 +1375,11 @@ macro Jfloat Jni.callStaticFloatMethod(Jni* self, Jclass cls, JmethodID methodID
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callStaticFloatMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callStaticFloatMethodAFn(self.env, cls, methodID, &args[0]);
     $else
-        return self.vtable.callStaticFloatMethodAFn(self.env, obj, cls, methodID, null);
+        return self.vtable.callStaticFloatMethodAFn(self.env, cls, methodID, null);
     $endif
 }
 
@@ -1327,11 +1395,11 @@ macro Jdouble Jni.callStaticDoubleMethod(Jni* self, Jclass cls, JmethodID method
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        return self.vtable.callStaticDoubleMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        return self.vtable.callStaticDoubleMethodAFn(self.env, cls, methodID, &args[0]);
     $else
-        return self.vtable.callStaticDoubleMethodAFn(self.env, obj, cls, methodID, null);
+        return self.vtable.callStaticDoubleMethodAFn(self.env, cls, methodID, null);
     $endif
 }
 
@@ -1347,11 +1415,11 @@ macro void Jni.callStaticVoidMethod(Jni* self, Jclass cls, JmethodID methodID, .
 	$if $vacount > 0:
         JValue[$vacount] args;
         $for var $i = 0; $i < $vacount; $i++:
-            args[$i] = (JValue)$vaarg[$i];
+            args[$i] = packValue($vaarg[$i]);
         $endfor
-        self.vtable.callStaticVoidMethodAFn(self.env, obj, cls, methodID, args.ptr);
+        self.vtable.callStaticVoidMethodAFn(self.env, cls, methodID, &args[0]);
     $else
-        self.vtable.callStaticVoidMethodAFn(self.env, obj, cls, methodID, null);
+        self.vtable.callStaticVoidMethodAFn(self.env, cls, methodID, null);
     $endif
 }
 
@@ -1439,19 +1507,19 @@ fn void Jni.setStaticDoubleField(Jni* self, Jclass cls, JfieldID fieldID, Jdoubl
 	self.vtable.setStaticDoubleFieldFn(self.env, cls, fieldID, value);
 }
 
-fn Jstring Jni.newString(Jni* self, char* bytes) {
-	return self.vtable.newStringFn(self.env, bytes);
+fn Jstring Jni.newString(Jni* self, Jchar* unicode, Jsize len) {
+	return self.vtable.newStringFn(self.env, unicode, len);
 }
 
 fn Jsize Jni.getStringLength(Jni* self, Jstring str) {
 	return self.vtable.getStringLengthFn(self.env, str);
 }
 
-fn char* Jni.getStringChars(Jni* self, Jstring str, Jboolean* isCopy) {
+fn Jchar* Jni.getStringChars(Jni* self, Jstring str, Jboolean* isCopy) {
 	return self.vtable.getStringCharsFn(self.env, str, isCopy);
 }
 
-fn void Jni.releaseStringChars(Jni* self, Jstring str, char* chars) {
+fn void Jni.releaseStringChars(Jni* self, Jstring str, Jchar* chars) {
 	self.vtable.releaseStringCharsFn(self.env, str, chars);
 }
 
@@ -1664,7 +1732,7 @@ fn int Jni.monitorExit(Jni* self, Jobject obj) {
     return self.vtable.monitorExitFn(self.env, obj);
 }
 
-fn int Jni.getJavaVM(Jni* self, JavaVM** vm) {
+fn int Jni.getJavaVM(Jni* self, JavaVM* vm) {
     return self.vtable.getJavaVMFn(self.env, vm);
 }
 
@@ -1726,4 +1794,57 @@ fn Jobject Jni.getModule(Jni* self, Jclass clazz) {
 
 fn bool Jni.isVirtualThread(Jni* self, Jobject obj) {
     return self.vtable.isVirtualThreadFn(self.env, obj);
+}
+
+// JavaVM (JNIInvokeInterface) methods
+
+fn Jint Jvm.destroyJavaVM(Jvm* self) {
+	return self.vtable.destroyJavaVMFn(self.vm);
+}
+
+fn Jint Jvm.attachCurrentThread(Jvm* self, void** penv, void* args) {
+	return self.vtable.attachCurrentThreadFn(self.vm, penv, args);
+}
+
+fn Jint Jvm.detachCurrentThread(Jvm* self) {
+	return self.vtable.detachCurrentThreadFn(self.vm);
+}
+
+fn Jint Jvm.getEnv(Jvm* self, void** penv, JniVersion version) {
+	return self.vtable.getEnvFn(self.vm, penv, (Jint)version);
+}
+
+fn Jint Jvm.attachCurrentThreadAsDaemon(Jvm* self, void** penv, void* args) {
+	return self.vtable.attachCurrentThreadAsDaemonFn(self.vm, penv, args);
+}
+
+/*
+ * Convenience: a ready-to-use Jni for the calling thread at the requested
+ * JNI version, or a zeroed Jni (env == null) on failure.
+ */
+fn Jni Jvm.jniOf(Jvm* self, JniVersion version) {
+	void* penv = null;
+	if (self.vtable.getEnvFn(self.vm, &penv, (Jint)version) != (Jint)JniResult.JNI_OK) {
+		Jni bad = { .env = null, .vtable = null };
+		return bad;
+	}
+	JNIEnv env = (JNIEnv)penv;
+	Jni jni = { env, *env };
+	return jni;
+}
+
+/*
+ * Convenience: attach the calling thread to the VM and return a
+ * ready-to-use Jni. 'args' is an optional JavaVMAttachArgs* (pass null).
+ * Pair with Jvm.detachCurrentThread() before the thread exits.
+ */
+fn Jni Jvm.attachCurrentThreadJni(Jvm* self, void* args) {
+	void* penv = null;
+	if (self.vtable.attachCurrentThreadFn(self.vm, &penv, args) != (Jint)JniResult.JNI_OK) {
+		Jni bad = { .env = null, .vtable = null };
+		return bad;
+	}
+	JNIEnv env = (JNIEnv)penv;
+	Jni jni = { env, *env };
+	return jni;
 }
